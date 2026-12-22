@@ -1,0 +1,246 @@
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -222,6 +222,9 @@
+         let from = modified(path);
+         let extension = if kind == "hlsl" { "dxil" } else { kind };
+         let to = out.join(format!("{name}.{extension}"));
++        if std::env::var_os("VODKA_USE_STAGED_SHADERS").is_some() && !to.exists() {
++            continue;
++        }
+         built.push(to.clone());
+         if kind != "hlsl" {
+             if modified(&to) < from
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -322,6 +322,11 @@
+         build = std::hint::black_box(BUILD_ID),
+         "vodka build"
+     );
++    tracing::info!(
++        variant = "vodka-12gb v0.0.3-alpha",
++        base = "vodka v0.9.0-rc.4",
++        "vodka-12gb v0.0.3-alpha (base: vodka v0.9.0-rc.4, defaults: tight=12GiB thin=6 spin=100us sendprep=off prelude=all)"
++    );
+     larp_tracy::thread_name("larp-main");
+     larp_tracy::wait_for_profiler();
+     let cli = Cli::try_parse().unwrap_or_else(|error| {
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -827,7 +827,7 @@
+     fn demote_due(&self, pending: u64, force: bool) -> bool {
+         let Some(f) = pressure_figures(self.figures) else { return false };
+         let sustained = self.over_since.is_some_and(|first| self.frame.saturating_sub(first) >= 2);
+-        (force || f.budget < SHARE_UNDER)
++        (force || f.budget < tight_budget_limit())
+             && (f.used >= f.budget || sustained)
+             && f.used.saturating_sub(pending) > f.target().saturating_sub(128 << 20)
+     }
+@@ -885,7 +885,7 @@
+     let room = match reserve {
+         Some(0) => return placement_cap(budget, upscaler),
+         Some(bytes) => bytes,
+-        None if budget >= SHARE_UNDER => features,
++        None if budget >= tight_budget_limit() => features,
+         None if upscaler => features.max(768 << 20),
+         None => features.max(512 << 20),
+     };
+@@ -922,7 +922,7 @@
+ /// past the budget the system pages and the device is removed.
+ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+     let cap = budget / 10 * 8;
+-    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
++    if upscaler && budget < tight_budget_limit() { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+ }
+ 
+ /// Whether Ray Reconstruction or frame generation is on, so takes card
+@@ -975,17 +975,33 @@
+     cached_tight_budget(&TIGHT, figures)
+ }
+ 
++fn tight_budget_limit() -> u64 {
++    static LIMIT: OnceLock<u64> = OnceLock::new();
++    *LIMIT.get_or_init(|| {
++        let gib = std::env::var("LARP_TIGHT_BUDGET_GIB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .map(|g| g.clamp(4, 64))
++            .unwrap_or(12);
++        tracing::info!(
++            tight_budget_gib = gib,
++            "vodka-12gb v0.0.3-alpha: tight VRAM budget threshold active"
++        );
++        gib << 30
++    })
++}
++
+ fn cached_tight_budget(cache: &OnceLock<bool>, sample: impl FnOnce() -> Option<Figures>) -> bool {
+     match cache.get() {
+         Some(&tight) => tight,
+-        None => pressure_figures(sample()).is_some_and(|f| *cache.get_or_init(|| f.budget < SHARE_UNDER)),
++        None => pressure_figures(sample()).is_some_and(|f| *cache.get_or_init(|| f.budget < tight_budget_limit())),
+     }
+ }
+ 
+-/// The budget under which the alias pool's host copies share memory
+-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
+-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
+-/// size: a card of 10 GB has about 9.)
++/// Default base constant (stock Vodka uses `10 GiB`; `tight_budget_limit()`
++/// raises the runtime threshold to `12 GiB` by default via `LARP_TIGHT_BUDGET_GIB`
++/// so 12 GB GPUs (~10.9–11.2 GiB DXGI budget) activate Vodka's tight-VRAM path).
++#[allow(dead_code)]
+ const SHARE_UNDER: u64 = 10 << 30;
+ 
+ // What was given up and what went past the target, since the last line.
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -958,7 +958,7 @@
+ }
+ 
+ fn spin_us_from(asked: Option<&str>) -> u32 {
+-    asked.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(200)
++    asked.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(100).min(200)
+ }
+ 
+ /// One thread's spin before it sleeps, sized by whether the last ones paid:
+@@ -3130,6 +3130,10 @@
+         // threads on 14-16T. Larger pools can already fit both sets of
+         // eight, and a 12T pool still gets its usual six translators.
+         (logical / 2).min(6)
++    } else if logical <= 24 {
++        // vodka-12gb v0.0.2-alpha: cap at 6 threads up to 24T (matches one
++        // 6-core CCD on Ryzen 9 5900X; override via LARP_THIN_THREADS).
++        (logical / 2).min(6)
+     } else {
+         (logical / 2).min(8)
+     }
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -626,9 +626,9 @@
+ 
+ fn prelude_uploads_setting(value: Option<&str>) -> PreludeUploads {
+     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
++        Some("0" | "false" | "off" | "no") => PreludeUploads::Off,
+         Some("1" | "true" | "on" | "yes") => PreludeUploads::Plain,
+-        Some("all") => PreludeUploads::All,
+-        _ => PreludeUploads::Off,
++        _ => PreludeUploads::All,
+     }
+ }
+ 
+@@ -17342,6 +17342,7 @@
+         #[cfg(feature = "diagnostics")]
+         crate::shadow::object_check_sweep();
+         // Take the pieces and their mappings alongside the other late uploads.
++        let t_uploads = detail.map(|_| std::time::Instant::now());
+         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+         if crate::ownedslab::zeros_waiting() {
+             self.flush_slab_zeros(this_submission, &mut copy_batch, prelude_sends.as_mut());
+@@ -17374,6 +17375,10 @@
+         // Signal after the copy uploads so the fence can complete during
+         // tile mapping and the rest of submission preparation.
+         self.signal_copies();
++        if let (Some(t), Some(start)) = (detail, t_uploads) {
++            t.send_part(0, start.elapsed());
++        }
++        let t_tiles = detail.map(|_| std::time::Instant::now());
+         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
+         // what the lists of this submission and later ones use, on the
+         // graphics queue ahead of them.
+@@ -17381,6 +17386,10 @@
+         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
+         // likewise ahead of the lists (larpcity/larp#5693).
+         crate::poolheap::send(self);
++        if let (Some(t), Some(start)) = (detail, t_tiles) {
++            t.send_part(1, start.elapsed());
++        }
++        let t_card = detail.map(|_| std::time::Instant::now());
+         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+         let back = declared_writes(runs, &copies.writes);
+         copies.reset();
+@@ -17401,10 +17410,17 @@
+             self.sends_signal(&mut submitted, late);
+             false
+         };
++        if let (Some(t), Some(start)) = (detail, t_card) {
++            t.send_part(2, start.elapsed());
++        }
++        let t_close = detail.map(|_| std::time::Instant::now());
+         // Steal from the back while the closer drains the front.
+         for list in runs.iter().rev() {
+             list.finish_pending_close();
+         }
++        if let (Some(t), Some(start)) = (detail, t_close) {
++            t.send_part(3, start.elapsed());
++        }
+         let prepared = std::time::Instant::now();
+         if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
+             t.preparation(started, initial, refreshed, prepared, late);
+@@ -21981,12 +21997,17 @@
+                 );
+                 if let Some(sample) = detail {
+                     let [lock, setup, refresh, send, queue] = sample.phases;
++                    let [s_up, s_tiles, s_card, s_close] = sample.send_parts;
+                     tracing::warn!(
+                         dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
+                         submit_lock_ms = format_args!("{lock:.2}"),
+                         prep_setup_ms = format_args!("{setup:.2}"),
+                         prep_refresh_ms = format_args!("{refresh:.2}"),
+                         prep_send_ms = format_args!("{send:.2}"),
++                        send_uploads_ms = format_args!("{s_up:.2}"),
++                        send_tiles_ms = format_args!("{s_tiles:.2}"),
++                        send_card_ms = format_args!("{s_card:.2}"),
++                        send_close_ms = format_args!("{s_close:.2}"),
+                         async_submit_ms = format_args!("{queue:.2}"),
+                         sync_submit_ms = format_args!("{:.2}", sample.synchronous_ms),
+                         relay_wait_ms = format_args!("{:.2}", sample.relay_ms),
+--- a/crates/larp-gpu/src/host/hitch_detail.rs
++++ b/crates/larp-gpu/src/host/hitch_detail.rs
+@@ -8,12 +8,14 @@
+ #[derive(Default)]
+ pub(super) struct Totals {
+     phases: [AtomicU64; 5],
++    send_parts: [AtomicU64; 4],
+     synchronous_us: AtomicU64,
+     relay_us: [AtomicU64; 11],
+ }
+ 
+ pub(super) struct Sample {
+     pub phases: [f64; 5],
++    pub send_parts: [f64; 4],
+     pub synchronous_ms: f64,
+     pub relay_ms: f64,
+     pub largest_reason: &'static str,
+@@ -55,6 +57,10 @@
+         self.add(4, elapsed);
+     }
+ 
++    pub(super) fn send_part(&self, part: usize, elapsed: Duration) {
++        self.send_parts[part].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
++    }
++
+     fn add(&self, slot: usize, elapsed: Duration) {
+         self.phases[slot].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+     }
+@@ -85,6 +91,7 @@
+         };
+         Sample {
+             phases: self.phases.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
++            send_parts: self.send_parts.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
+             synchronous_ms: self.synchronous_us.swap(0, Ordering::Relaxed) as f64 / 1e3,
+             relay_ms: waits.iter().map(|&v| v as f64).sum::<f64>() / 1e3,
+             largest_reason: reason,
+--- a/crates/larp-gpu/src/host/sendprep.rs
++++ b/crates/larp-gpu/src/host/sendprep.rs
+@@ -67,9 +67,9 @@
+     static MODE: OnceLock<u8> = OnceLock::new();
+     *MODE.get_or_init(|| {
+         let m = match std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+-            "0" | "off" => OFF,
++            "1" | "on" | "live" | "true" | "yes" => LIVE,
+             "report" => REPORT,
+-            _ => LIVE,
++            _ => OFF,
+         };
+         if m != OFF {
+             FIRST_FRAME.store(crate::frame::current(), Relaxed);
